@@ -62,6 +62,7 @@ const MAX_CHAIN_WALK = 8192;
  *  position alone; here the second consecutive match must ALSO line up with
  *  the view, which a stray duplicate cannot provide). */
 import { sha256Hex } from "../storage/store.js";
+import { planStoredMessageRow, type HandoffReplyStashRow } from "../storage/ingest.js";
 
 const MIN_SEAM_RUN = 2;
 
@@ -114,6 +115,8 @@ interface ViewRow {
 
 interface SnapshotRenderDeps {
     sessionId: string;
+    /** Input and output of the same accepted pin, before any render or egress swap. */
+    replyPin?: { decoded: BiliMessage[]; pinned: BiliMessage[]; windowSize?: number };
     /** #3812: plugin lanes bypass this engine's RENDER (no snapshot render,
      *  no degrade marker, nothing observed) — the D-lane stays off for them.
      *  NOTE (7439 ruling 5, 2026-11-21): "client-authoritative by design" is
@@ -527,21 +530,42 @@ export function buildAnchoredView(session: Session, tailMsgs: BiliMessage[], pro
  *  value instead of minting the current turn's Date.now(). Mutates the tail objects
  *  in place; the array reference is preserved so the `renderMsgs !== msgs`
  *  discriminator in the prepare lanes still holds. */
-function attachHandoffReplyTimestamps(session: Session, msgs: BiliMessage[]): void {
-    const stash = session.metadata["handoffReply"] as { rows?: Array<{ msgId: string; ts?: number }> } | undefined;
+function attachHandoffReplyTimestamps(session: Session, msgs: BiliMessage[], pin: SnapshotRenderDeps["replyPin"]): void {
+    const stash = session.metadata["handoffReply"] as { request?: number; rows?: HandoffReplyStashRow[] } | undefined;
     const rows = stash?.rows;
     if (!rows || rows.length === 0) return;
     const tsById = new Map<string, number>();
-    for (const row of rows) if (typeof row.ts === "number") tsById.set(row.msgId, row.ts);
+    if (pin) {
+        // The prior request's last host id anchors its captured reply. An edit,
+        // dropped reply or stale stash must not date another occurrence of "ok".
+        const anchor = session.lastMessages?.at(-1)?.id;
+        if (!anchor || stash.request !== session.stats.requests - 1 || pin.decoded.length !== pin.pinned.length) return;
+        const start = pin.windowSize === undefined ? pin.pinned.findIndex(m => m.id === anchor) + 1 : pin.pinned.length - pin.windowSize;
+        if (start <= 0 || pin.pinned[start - 1]?.id !== anchor) return;
+        for (const [i, row] of rows.entries()) {
+            const source = pin.decoded[start + i];
+            if (!source || source.role !== "assistant" || source.contentType !== row.kind || source.imagePart) break;
+            // A full decode numbers identical occurrences exactly as capture did.
+            // A watermark decodes only the appended suffix. Its counters omit
+            // host-pinned duplicates in the prefix, so compare the stored identity.
+            const matches = pin.windowSize === undefined ? source.id === row.msgId : planStoredMessageRow(source).identity === row.identity;
+            if (!matches) break;
+            if (typeof row.ts === "number") tsById.set(pin.pinned[start + i]!.id, row.ts);
+        }
+    } else {
+        for (const row of rows) if (typeof row.ts === "number") tsById.set(row.msgId, row.ts);
+    }
     if (tsById.size === 0) return;
     for (const m of msgs) {
-        if (m.ts === undefined && tsById.has(m.id)) m.ts = tsById.get(m.id)!;
+        const ts = tsById.get(m.id);
+        if (ts !== undefined && m.ts === undefined && !Object.hasOwn(session.state.messageRefs.byRaw, m.id)
+            && !Object.hasOwn(session.state.tsStamps ?? {}, m.id)) m.ts = ts;
     }
 }
 
 export function maybeSnapshotView(session: Session, clientMsgs: BiliMessage[], deps: SnapshotRenderDeps): BiliMessage[] {
     const view = maybeSnapshotViewInner(session, clientMsgs, deps);
-    attachHandoffReplyTimestamps(session, view);
+    attachHandoffReplyTimestamps(session, view, deps.replyPin);
     return view;
 }
 

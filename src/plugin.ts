@@ -238,13 +238,17 @@ function headerValue(headers: Record<string, string | string[] | undefined>, nam
     return t && t.length > 0 ? t : undefined;
 }
 
+export function isDshConversation(session: Session, headers: import("node:http").IncomingHttpHeaders): boolean {
+    return pluginAgentHeader(headers) === "dsh" && pluginConversationHeader(headers) === session.id
+        && pluginPurposeHeader(headers) === PLUGIN_PURPOSE_CONVERSATION;
+}
+
 /** Attach a DSH event time only after the lane proved the host identity.
  *  Visit the bounded element tail, including siblings of a split wire message.
  *  Existing refs and stamps retain their original render across replays. */
 export function applyDshEventTimes(pinned: CoreMessage[], session: Session, headers: import("node:http").IncomingHttpHeaders): void {
     const raw = headers[DSH_MESSAGE_TIMES_HEADER];
-    if (typeof raw !== "string" || pluginAgentHeader(headers) !== "dsh" ||
-        pluginConversationHeader(headers) !== session.id || pluginPurposeHeader(headers) !== PLUGIN_PURPOSE_CONVERSATION) return;
+    if (typeof raw !== "string" || !isDshConversation(session, headers)) return;
     const times = readDshEventTimes(raw);
     if (!times) return;
     let elements = 0;

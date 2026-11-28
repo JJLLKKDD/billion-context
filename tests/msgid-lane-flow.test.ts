@@ -40,7 +40,7 @@ interface Harness {
     close: () => Promise<void>;
 }
 
-async function harness(pin: boolean): Promise<Harness> {
+async function harness(pin: boolean, headers: Record<string, string> = {}): Promise<Harness> {
     const dir = mkdtempSync(join(testRoot, "run-"));
     // #4491: the rollout gate (default 0%). The lane accepts msgIds and pins
     // the in-memory canonical either way; only with the feature ON does the
@@ -81,7 +81,7 @@ async function harness(pin: boolean): Promise<Harness> {
     const turn = async (t: Turn) => {
         const response = await fetch(`${proxyUrl}/__bili/plugin/turn`, {
             method: "POST",
-            headers: { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": "conv-msgid-1",
+            headers: { "content-type": "application/json", "x-bili-plugin": "dsh", "x-bili-plugin-conversation": "conv-msgid-1", ...headers,
                 ...(t.eventTimes ? { "x-bili-plugin-purpose": "conversation", "x-bili-dsh-message-times": encodeURIComponent(JSON.stringify(t.eventTimes)) } : {}) },
             body: JSON.stringify({ conversationId: "conv-msgid-1", sinceSeq: t.sinceSeq, ...(t.resync ? { resync: true } : {}), ...(t.msgIds !== undefined ? { msgIds: t.msgIds } : {}), path: "/v1/messages", request: { model: "claude-test", max_tokens: 1024 }, messages: t.messages }),
         });
@@ -127,6 +127,24 @@ async function harness(pin: boolean): Promise<Harness> {
 const wmsg = (text: string) => ({ role: "user", content: [{ type: "text", text: text.repeat(200) }] });
 const umsg = (text: string) => ({ role: "user", content: [{ type: "text", text: text }] });
 const amsg = (text: string) => ({ role: "assistant", content: [{ type: "text", text: text }] });
+
+test("DSH incremental turn without frame times dates the actual reply from the preceding turn (#6070)", async (t) => {
+    const h = await harness(true, { "x-bili-plugin-purpose": "conversation" });
+    try {
+        const evening = Date.UTC(2026, 10, 9, 22, 39, 17, 160);
+        let now = evening;
+        t.mock.method(Date, "now", () => now);
+        const first = await h.turn({ sinceSeq: 0, resync: true, messages: [umsg("first")], msgIds: ["u1"] });
+        assert.equal(first.appliedSeq, 1);
+        now += 8 * 60 * 60 * 1000;
+        const next = await h.turn({ sinceSeq: 1, messages: [amsg("answer"), umsg("next")], msgIds: ["a1", "u2"] });
+        assert.equal(next.appliedSeq, 3);
+        await h.settle();
+        assert.deepEqual(h.rows().map(({ msgId, ts }) => [msgId, ts]), [["u1", evening], ["a1", evening], ["u2", now]]);
+    } finally {
+        await h.close();
+    }
+});
 
 test("DSH incremental turn preserves the prior reply's frame time across assembly (#6070)", async () => {
     const h = await harness(true);

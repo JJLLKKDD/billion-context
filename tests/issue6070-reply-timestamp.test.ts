@@ -31,6 +31,7 @@ import path from "node:path";
 import test from "node:test";
 import type { BiliMessage } from "acp-kernel/wire";
 import { openaiToCore } from "acp-kernel/wire";
+import { applyMsgIdPin, applyWireMsgIdPin, validateWireMsgIds, wirePinGroups } from "../src/msgid-pin.ts";
 import { createSession, type Session } from "../src/session.ts";
 import { createHandoffReply } from "../src/server/handoff-response.ts";
 import { maybeSnapshotView } from "../src/server/snapshot-render.ts";
@@ -106,4 +107,51 @@ test("#6070: a host-carried ts on the re-sent reply wins — the injection never
     const replyInView = view.find((m) => m.id === replyCore.id)!;
     assert.equal(replyInView.ts, hostTs, "a host-carried ts must win — the injection must not clobber it");
     assert.notEqual(replyInView.ts, rows[0].ts, "the host ts (not the capture ts) must be used");
+});
+
+test("#6070: captured split reply dates only the new sibling of a validated wire id", () => {
+    const session = createSession("ts-6070-split");
+    const question = { role: "user" as const, content: "evening question" };
+    session.lastMessages = applyMsgIdPin(convo([question]), ["u1"]);
+    session.stats.requests = 1;
+    const capture = createHandoffReply(session, undefined, "openai");
+    capture.append("0", "text", "checking");
+    capture.tool("1", "read", "call-id", '{"file":"example"}');
+    capture.save();
+    const expected = stashRows(session)[1].ts;
+    assert.equal(typeof expected, "number");
+
+    // A legacy ref exists for the text part, but it has no stored time.
+    session.state.messageRefs.byRaw.reply = "m00002";
+    session.state.messageRefs.byRef.m00002 = "reply";
+    session.stats.requests++;
+    const { msgs: decoded } = openaiToCore({ messages: [question, {
+        role: "assistant", content: "checking", tool_calls: [{
+            id: "call-id", type: "function", function: { name: "read", arguments: '{"file":"example"}' },
+        }],
+    }] });
+    const groups = wirePinGroups(decoded);
+    assert.ok(groups?.split);
+    const checked = validateWireMsgIds(["u1", "reply"], groups);
+    assert.ok(checked.ok);
+    const pinned = applyWireMsgIdPin(decoded, groups, checked.ids);
+    const view = maybeSnapshotView(session, pinned, { sessionId: session.id, pluginMode: true, replyPin: { decoded, pinned } });
+    assert.deepEqual(view.map(m => [m.id, m.ts]), [["u1", undefined], ["reply", undefined], ["reply#p1", expected]]);
+});
+
+test("#6070: a missing anchor, stale capture or intervening turn cannot date an unrelated reply", () => {
+    const session = createSession("ts-6070-unmatched");
+    const question = { role: "user" as const, content: "evening question" };
+    const answer = { role: "assistant" as const, content: "ok" };
+    session.lastMessages = applyMsgIdPin(convo([question]), ["u1"]);
+    withReply(session, answer.content);
+    const hash = stashRows(session)[0].msgId;
+    for (const [request, preceding, extra] of [[2, "other-user", false], [3, "u1", false], [2, "u1", true]] as const) {
+        session.stats.requests = request;
+        const decoded = convo([question, ...(extra ? [{ ...question, content: "another question" }] : []), answer]);
+        // Even a valid host id spelled exactly like the captured hash is not proof.
+        const pinned = applyMsgIdPin(decoded, [preceding, ...(extra ? ["other-user"] : []), hash]);
+        const view = maybeSnapshotView(session, pinned, { sessionId: session.id, pluginMode: true, replyPin: { decoded, pinned } });
+        assert.equal(view.at(-1)?.ts, undefined);
+    }
 });

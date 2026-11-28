@@ -54,7 +54,7 @@ import { applyImageRescaleItems } from "../image-rescale.js";
 import { clampOutgoingOutput, countLoadedToolTokens, countSystemAndToolsTokens, dshLedgerFloorTokens, emergencyNudgeArmed, emergencyNudgeForConfig, modelVisibleTools } from "./budget.js";
 import { FORCE_TEXT_PROTOCOL, injectResponsesTool, injectTool } from "./inject.js";
 import { nudgeOn, resolveLaneDecisions, surfaceOffDetail } from "./lane-decisions.js";
-import { applyDshEventTimes, pluginAgentHeader } from "../plugin.js";
+import { applyDshEventTimes, isDshConversation, pluginAgentHeader } from "../plugin.js";
 import { egressAuthorityArmed, egressBlockLedgerFor, egressTinyBudget, recordAuthorityTurn, resolveEgressAuthority, stampEgressSeqs } from "./egress-lane-io.js";
 import { EgressAuthorityRejectError } from "../storage/egress-record.js";
 
@@ -347,7 +347,10 @@ export async function prepareResponses(
             noteAnchoredRender(session, log);
             renderMsgs = anchored.view;
         } else {
-            renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log });
+            renderMsgs = maybeSnapshotView(session, msgs, { sessionId, pluginMode, log,
+                replyPin: s0.pinned && isDshConversation(session, req.headers)
+                    ? { decoded: projection.msgs, pinned: s0.pinned } : undefined,
+            });
         }
         // #7439 follow-up (C6): egress-on sequence authority (see egress-lane-io).
         renderMsgs = stampEgressSeqs(getStore()?.egressOpLogStore(), sessionId, renderMsgs);

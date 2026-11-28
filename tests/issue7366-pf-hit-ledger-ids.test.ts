@@ -17,10 +17,11 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { defaultConfig } from "acp-kernel";
+import { defaultConfig, formatTagTime } from "acp-kernel";
 import { startServer } from "../src/server.ts";
 import type { ProxyOptions } from "../src/config.ts";
 import { SessionStore, _setStoreForTest } from "../src/persist.ts";
+import { getSession } from "../src/session.ts";
 import { _setForTest as setRegistryForTest } from "../src/registry.ts";
 import { setLogCapture } from "../src/logger.ts";
 
@@ -45,6 +46,8 @@ test("pinned watermark-HIT turns ledger the DECLARED tail ids (#7366)", async (t
     process.env.BILI_ROLLOUT_EGRESS_PLANE = "0";
     const savedWm = process.env.BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK;
     const savedInc = process.env.BILI_ROLLOUT_PLUGIN_MSG_ID_INCREMENTAL;
+    const savedToggle = process.env.BILI_MESSAGE_TIMESTAMPS;
+    process.env.BILI_MESSAGE_TIMESTAMPS = "1";
     process.env.BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK = "1";
     process.env.BILI_ROLLOUT_PLUGIN_MSG_ID_INCREMENTAL = "1";
     const logs: string[] = [];
@@ -54,11 +57,20 @@ test("pinned watermark-HIT turns ledger the DECLARED tail ids (#7366)", async (t
         const store = new SessionStore({ dir: join(dir, "sessions"), enabled: true, debounceMs: 15 });
         _setStoreForTest(store);
         const upstreamTimeHeaders: unknown[] = [];
+        let upstreamMessages: { role: string; content: string }[] = [];
         const upstream = http.createServer((req, res) => {
             upstreamTimeHeaders.push(req.headers["x-bili-dsh-message-times"]);
-            req.resume();
+            const chunks: Buffer[] = [];
+            req.on("data", (chunk: Buffer) => chunks.push(chunk));
             req.on("end", () => {
+                upstreamMessages = JSON.parse(Buffer.concat(chunks).toString("utf8")).messages ?? [];
                 res.writeHead(200, { "content-type": "application/json" });
+                if (req.url?.endsWith("/responses")) {
+                    res.end(JSON.stringify({ id: "resp-test", object: "response", status: "completed", model: MODEL,
+                        output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+                        usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } }));
+                    return;
+                }
                 res.end(JSON.stringify({
                     id: "chatcmpl-test", object: "chat.completion", model: MODEL,
                     choices: [{ index: 0, message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
@@ -89,11 +101,12 @@ test("pinned watermark-HIT turns ledger the DECLARED tail ids (#7366)", async (t
                 messages: unknown[],
                 headers: Record<string, string> = {},
                 extraBody: Record<string, unknown> = {},
+                path: "chat/completions" | "responses" = "chat/completions",
             ): Promise<Map<string, string>> => {
-                const resp = await fetch(`http://127.0.0.1:${proxyPort}/v1/chat/completions`, {
+                const resp = await fetch(`http://127.0.0.1:${proxyPort}/v1/${path}`, {
                     method: "POST",
                     headers: { "content-type": "application/json", "x-bili-plugin": "opencode", "x-acp-session": sessionId, ...headers },
-                    body: JSON.stringify({ model: MODEL, stream: false, messages, ...extraBody }),
+                    body: JSON.stringify({ model: MODEL, stream: false, [path === "responses" ? "input" : "messages"]: messages, ...extraBody }),
                 });
                 assert.equal(resp.status, 200, `expected 200, headers=${JSON.stringify(headers)}`);
                 await resp.text();
@@ -199,6 +212,91 @@ test("pinned watermark-HIT turns ledger the DECLARED tail ids (#7366)", async (t
                 `unpinned sessions keep the legacy content-hash ids (got ${unrows[3].msg_id})`,
             );
 
+            await t.test("old DSH plugin with pinned ids keeps each captured reply's time (#6070)", async (t) => {
+                const sid = "conv-dsh-time-old-plugin";
+                const evening = Date.UTC(2026, 10, 9, 22, 39, 22, 890);
+                const later = evening + 71_000;
+                const morning = evening + 8 * 60 * 60 * 1000;
+                let now = evening;
+                t.mock.method(Date, "now", () => now);
+                const headers = { "x-bili-plugin": "dsh", "x-bili-plugin-conversation": sid, "x-bili-plugin-purpose": "conversation" };
+                const wire = [msg("user", 0)];
+                const ids = ["user-a", "reply-a", "user-b", "reply-b", "unmatched", "user-c"];
+                const send = () => post(wire, headers, { biliMsgIds: ids.slice(0, wire.length) });
+                await send();
+                const session = getSession(sid);
+                const stash = () => (session.metadata.handoffReply as { rows: { msgId: string; ts: number }[] }).rows[0];
+                assert.match(stash().msgId, /^h_/);
+                assert.equal(stash().ts, evening);
+
+                now = later;
+                wire.push({ role: "assistant", content: "ok" }, msg("user", 1));
+                await send();
+                assert.match(stash().msgId, /^h_[a-f0-9]+_1$/, "the second identical reply has its own codec occurrence id");
+                assert.equal(stash().ts, later);
+                now = morning;
+                wire.push({ role: "assistant", content: "ok" }, { role: "assistant", content: "an uncaptured reply" }, msg("user", 2));
+                await send();
+                await settle(sid);
+                const expected = [evening, evening, later, later, morning, morning];
+                assert.deepEqual(idRows(sid).map(r => [r.msg_id, r.ts]), ids.map((id, i) => [id, expected[i]]));
+                assert.deepEqual(ids.map(id => session.state.tsStamps?.[id]), expected);
+                assert.equal(session.state.messageRefs.byRaw["reply-a"], "m00002");
+                for (const [i, id] of ids.entries()) {
+                    const ref = session.state.messageRefs.byRaw[id];
+                    const tag = `time="${formatTagTime(expected[i]!)}">${ref}</acp>`;
+                    assert.ok(upstreamMessages.some(m => m.content?.includes(tag)), `upstream missing ${tag}`);
+                }
+
+                // On an upgraded plugin the frame can be a few milliseconds later
+                // than capture. Even a conflicting old frame cannot rewrite m00002.
+                const frame = morning + 5;
+                now += 10_000;
+                wire.push({ role: "assistant", content: "ok" }, msg("user", 3));
+                await post(wire, { ...headers, "x-bili-dsh-message-times": encodeURIComponent(JSON.stringify([
+                    ["reply-a", now], ["reply-c", frame],
+                ])) }, { biliMsgIds: [...ids, "reply-c", "user-d"] });
+                await settle(sid);
+                assert.equal(session.state.tsStamps?.["reply-a"], evening);
+                assert.equal(session.state.tsStamps?.["reply-c"], frame);
+                assert.equal(idRows(sid).find(r => r.msg_id === "reply-c")?.ts, frame);
+            });
+
+            await t.test("DSH Responses input binds its captured reply to the validated host id (#6070)", async (t) => {
+                const sid = "conv-dsh-time-old-responses";
+                const headers = { "x-bili-plugin": "dsh", "x-bili-plugin-conversation": sid, "x-bili-plugin-purpose": "conversation" };
+                const evening = Date.UTC(2026, 10, 9, 22, 39, 22, 890);
+                let now = evening;
+                t.mock.method(Date, "now", () => now);
+                const first = { type: "message", role: "user", content: "evening question" };
+                await post([first], headers, { biliMsgIds: ["u1"] }, "responses");
+                now += 8 * 60 * 60 * 1000;
+                await post([first, { type: "message", role: "assistant", content: "ok" },
+                    { type: "message", role: "user", content: "morning question" }],
+                    headers, { biliMsgIds: ["u1", "a1", "u2"] }, "responses");
+                await settle(sid);
+                assert.deepEqual(idRows(sid).map(r => [r.msg_id, r.ts]), [["u1", evening], ["a1", evening], ["u2", now]]);
+            });
+
+            await t.test("a verified DSH watermark append keeps the new occurrence of a repeated captured reply (#6070)", async (t) => {
+                const sid = "conv-dsh-time-old-window";
+                const evening = Date.UTC(2026, 10, 9, 22, 39, 22, 890);
+                let now = evening;
+                t.mock.method(Date, "now", () => now);
+                const headers = { "x-bili-plugin": "dsh", "x-bili-plugin-conversation": sid, "x-bili-plugin-purpose": "conversation" };
+                const prefix = [msg("user", 0), { role: "assistant", content: "ok" }, msg("user", 1)];
+                await post(prefix, headers, { biliMsgIds: ["u0", "a0", "u1"] });
+                await settle(sid);
+                now += 8 * 60 * 60 * 1000;
+                logs.length = 0;
+                await post([...prefix, { role: "assistant", content: "ok" }, msg("user", 2)], {
+                    ...headers, "x-bili-pf-count": "3", "x-bili-pf-tail-ids": "u1,a1,u2",
+                });
+                await settle(sid);
+                assert.ok(logs.some(line => line.includes("fastpath HIT") && line.includes(sid)));
+                assert.equal(idRows(sid).find(r => r.msg_id === "a1")?.ts, evening);
+            });
+
             await t.test("DSH event times survive a full seed and a tail-only watermark HIT (#6070)", async () => {
                 const sid = "conv-dsh-time";
                 const evening = Date.UTC(2026, 10, 9, 22, 39, 17, 160);
@@ -233,6 +331,8 @@ test("pinned watermark-HIT turns ledger the DECLARED tail ids (#7366)", async (t
         }
     } finally {
         setLogCapture(null);
+        if (savedToggle === undefined) delete process.env.BILI_MESSAGE_TIMESTAMPS;
+        else process.env.BILI_MESSAGE_TIMESTAMPS = savedToggle;
         if (savedWm === undefined) delete process.env.BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK;
         else process.env.BILI_ROLLOUT_PLUGIN_FULL_RESEND_WATERMARK = savedWm;
         if (savedInc === undefined) delete process.env.BILI_ROLLOUT_PLUGIN_MSG_ID_INCREMENTAL;
