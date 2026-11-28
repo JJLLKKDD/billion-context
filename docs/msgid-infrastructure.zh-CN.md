@@ -54,6 +54,7 @@
 | 消费方 | 位置 | 回答的问题 | id 使用边界 |
 |---|---|---|---|
 | ① 存储列身份 | unified store `messages.msg_id` | settle/reconcile 一切 join 的主键 | 唯一身份空间入口,其余四方的 id 证据最终都折到这里 |
+| ↳ 图片恢复 (#5489) | `src/server/handle.ts`、`src/image-restore.ts` | 原图属于哪个已分配的 ref？ | OpenAI 和 Anthropic 插件请求用 prepare 确认的 core id 在 `messageRefs.byRaw` 中查找 ref。OpenAI 的 assistant/tool 图片通过原消息的 `wireIndex` 对应到该 core。透传请求未生成 core 时，可从原请求找回已有的内容派生 ref。 |
 | ② session-resolve 最后一档 #5719 | tryMsgIdRescue(src/session-resolve.ts ~:324;fork-exit 调用点 ~:432/:481/:501) | 字节/标签证据被压缩或 system 重写摧毁后,这条请求还是不是既有会话? | 同一 raw key 下**任意 id 重叠 ⇒ 认定同会话**;注意它不做 lane 归属判定(§7 边界 B) |
 | ③ 结算 membership 探针 #4805 | probeRequestMembership(src/request-membership.ts;调用点 src/server/prepare-openai.ts:597、prepare-anthropic.ts:640;消费 cache-ledger.ts:1866) | 这个 id 是否已被本会话账本准入?needle = 最近准入 id | **纯证据,永不进身份空间**、永不 re-key/fork;误伤仅致一轮结算未决,自癒 |
 | ④ 增量车道 canonical 行 #4491/#4834 | src/incremental-lane.ts(validateMsgIds :623、认领复用 400 :628、cache-control rekey :631-635;dsh 侧 burned-claim 预筛 ~:2584) | 本轮增量追加了哪些正史行? | 认领语义:已认领 id 再上行=重试风暴信号,整回合 400 |

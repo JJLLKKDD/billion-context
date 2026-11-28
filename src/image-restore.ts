@@ -315,21 +315,7 @@ function openaiDroppedImageParts(body: unknown): Array<RestorableImage & { wireI
     return out;
 }
 
-/** Parse the INBOUND wire body into core messages and index every carried image
- *  by its mNNNNN ref. A message is indexed only when it is already known to the
- *  session (`state.messageRefs.byRaw[message.id]` resolves) — brand-new tail
- *  messages have no ref yet and sit inside the protected tail anyway, so
- *  folding never archives them. Returns an empty map when nothing is
- *  recoverable (no images, no refs, or an unparseable body). */
-export function buildIncomingImageIndex(
-    parsed: unknown,
-    protocol: WireProtocol,
-    state: CompressionState,
-    sessionId: string,
-): Map<string, IndexedImage[]> {
-    const index = new Map<string, IndexedImage[]>();
-    const byRaw = state?.messageRefs?.byRaw;
-    if (!byRaw) return index;
+function decodeImageMessages(parsed: unknown, protocol: WireProtocol): CoreMessage[] | undefined {
     let result: unknown;
     try {
         switch (protocol) {
@@ -338,6 +324,7 @@ export function buildIncomingImageIndex(
             case "google": result = googleToCore(parsed as GoogleRequestBody); break;
             case "responses": result = responsesToCore(parsed as ResponsesRequestBody); break;
         }
+        return coreMsgsOf(result);
     } catch (e) {
         // Fail-open by design (an unparseable body must not kill the request),
         // but visible: a converter throw here silently disables image recovery
@@ -349,9 +336,26 @@ export function buildIncomingImageIndex(
             conversionWarned.add(sig);
             loggerLog("warn", `[image-restore] inbound index conversion failed — images in affected sessions are NOT recoverable until this wire shape is handled (${sig}; #2824 class — please report the body shape)`);
         }
-        return index;
+        return undefined;
     }
-    const msgs = coreMsgsOf(result);
+}
+
+/** Index inbound pixels only under refs allocated to their core messages. Plugin
+ *  prepares pass the original cores with their accepted ids and image sidecars.
+ *  The raw wire also carries OpenAI assistant/tool pixels dropped by the codec. */
+export function buildIncomingImageIndex(
+    parsed: unknown,
+    protocol: WireProtocol,
+    state: CompressionState,
+    sessionId: string,
+    originalMessages?: readonly CoreMessage[],
+): Map<string, IndexedImage[]> {
+    const index = new Map<string, IndexedImage[]>();
+    const byRaw = state?.messageRefs?.byRaw;
+    if (!byRaw) return index;
+    // A passthrough (e.g. an Anthropic classifier) has no prepared cores,
+    // but its wire body may still carry pixels for a known content-derived ref.
+    const msgs = originalMessages?.length ? originalMessages : decodeImageMessages(parsed, protocol);
     if (!msgs) return index;
     // #5489: map each originating wire-message index to ONE ref (a text-content
     // core's ref when the message has one, else its first core's ref) so the

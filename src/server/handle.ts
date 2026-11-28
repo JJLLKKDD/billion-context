@@ -3122,6 +3122,9 @@ async function handleRequest(
             // #5683: this round's merged three-level compress settings, captured
             // so the post-prepare gate stamp below can read the policy knobs.
             let preparedCs: CompressSettings | undefined;
+            // These plugin wires can pin host ids or fall back to content ids.
+            // Only prepare's original cores tell us which ids received refs.
+            const indexPreparedImages = bodyMayCarryImages && !countTokens && pluginMode && (protocol === "openai" || protocol === "anthropic");
             // #4753: `let` + `| undefined` so releaseRequestInput below can drop
             // the closure (and with it its captured input-only state) once the
             // upstream response boundary is reached.
@@ -3183,8 +3186,9 @@ async function handleRequest(
                     // #1995/#2607: index recoverable historical images by ref from the RAW
                     // inbound body on every request — archivable media folds by default
                     // and decompress({ imageRef }) must reach those pixels after they
-                    // leave the wire; latest-wins per request. The post-prepare refresh
-                    // below merges in refs assigned during this turn's prepare.
+                    // leave the wire; latest-wins per request. Plugin wires that
+                    // pin ids publish their index after prepare. Other lanes merge
+                    // this entry-time index with refs assigned during prepare.
                     // (The former `stripImages` wire-side removal is gone — default
                     // folding is the only path that drops media now. count_tokens
                     // requests skip the (pure bookkeeping) index rebuild.)
@@ -3193,9 +3197,11 @@ async function handleRequest(
                     // result, minus the wasted wire→core pass).
                     // Eviction rides along (best-effort, throttled to once a minute).
                     if (protocol && !countTokens) {
-                        session.incomingImageIndex = bodyMayCarryImages
-                            ? buildIncomingImageIndex(parsed, protocol, session.state, session.id)
-                            : new Map<string, IndexedImage[]>();
+                        if (!indexPreparedImages) {
+                            session.incomingImageIndex = bodyMayCarryImages
+                                ? buildIncomingImageIndex(parsed, protocol, session.state, session.id)
+                                : new Map<string, IndexedImage[]>();
+                        }
                         if (session.lastImgPrune === undefined || Date.now() - session.lastImgPrune > 60_000) {
                             session.lastImgPrune = Date.now();
                             pruneRetrieveImgExports(session.id);
@@ -3246,6 +3252,11 @@ async function handleRequest(
                     // Anthropic-on-Vertex wire the body carries none, and the
                     // relay's compress-loop rebuild reads it from here.
                     preparedOut.model = requestModel;
+                    if (indexPreparedImages) {
+                        // Replace the index on each prepare, including preflight rebuilds.
+                        // Merging a raw decode could attach these bytes to an old hash ref.
+                        session.incomingImageIndex = buildIncomingImageIndex(parsed, protocol, session.state, session.id, preparedOut.originalMessages);
+                    }
                     return preparedOut;
                 };
                 // #1295: stamp the envelope meta onto every Prepared for this
@@ -3343,7 +3354,7 @@ async function handleRequest(
                 // #2824: skipped for provably image-free bodies — the rebuild
                 // would find nothing regardless of which refs prepare just
                 // assigned (refs gate indexing; they cannot create images).
-                if (!countTokens && !responsesCompact && protocol && prepared && bodyMayCarryImages) {
+                if (!countTokens && !responsesCompact && protocol && prepared && bodyMayCarryImages && !indexPreparedImages) {
                     session.incomingImageIndex = refreshIncomingImageIndex(parsed, protocol, session.state, session.id, session.incomingImageIndex);
                 }
                 // #2155 self-heal round: one evaluation per request, on the
