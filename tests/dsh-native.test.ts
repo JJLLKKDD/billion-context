@@ -13,6 +13,13 @@ import { isDshCompactionActive, _resetDshCompactionVerdictForTest } from "../src
 import { once } from "node:events";
 import { startServer } from "../src/server.ts";
 import { defaultConfig } from "acp-kernel";
+import type { OpenAIMessage, OpenAIRequestBody } from "acp-kernel/wire";
+import { loadOptions } from "../src/config.ts";
+import { _resetStoreForTest } from "../src/persist.ts";
+import { _resetForTest as resetRegistryForTest, _setForTest as setRegistryForTest } from "../src/registry.ts";
+import { getSession, _resetSessionsForTest } from "../src/session.ts";
+import { closeServers } from "./server-close-guard.ts";
+import { startFakeUpstream } from "./wire-contract-fakes.ts";
 
 // #3370: the incremental-turn conversion must stamp the marker header on the
 // SAME init as the body swap (atomic, omp pattern) — the old arms-a-flag /
@@ -708,6 +715,108 @@ function mockCtx() {
         registrationOrder: () => [...order],
     };
 }
+
+test("#6985: native compress rejects nested block ranges before consuming any block, then accepts disjoint ranges", async (t) => {
+    const upstream = await startFakeUpstream("openai-chat");
+    t.after(upstream.close);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bili-dsh-overlap-"));
+    t.after(() => rmrf(dir));
+    await withEnv({
+        DSH_HOME: dir, BILI_SESSIONS_DIR: path.join(dir, "sessions"), BILI_CONFIG_FILE: path.join(dir, "config.json"),
+        XDG_STATE_HOME: dir, XDG_DATA_HOME: dir, XDG_CACHE_HOME: dir, BILLION_CONTEXT_PROXY: undefined,
+    }, async () => {
+        _resetStoreForTest();
+        _resetSessionsForTest();
+        setRegistryForTest({});
+        const options = loadOptions({});
+        const server = await startServer({
+            ...options, port: 0, upstream: upstream.url, log: false, logFile: "off",
+            routes: { [upstream.url]: { models: { "gpt-test": { context: options.modelContextLimit } } } },
+            autoUpdate: false, advisoryCheck: false, releaseNotesCheck: false,
+        });
+        try {
+            await once(server, "listening");
+            const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+            process.env.BILLION_CONTEXT_PROXY = origin;
+            _resetRegisterForTest(origin);
+            const agent = { session: { id: "s6985-blocks" } };
+            const ctx = mockCtx();
+            ctx.setInitiator(agent);
+            apply(ctx);
+            await waitFor(() => ctx.registeredTools.some((tool) => tool.name === "compress"), "native compress registration");
+            const compress = ctx.registeredTools.find((tool) => tool.name === "compress")!;
+            const submit = async (...ranges: string[]) => {
+                const result = await compress.execute({ content: ranges.join("\n\n") }, { agent });
+                assert.equal(typeof result, "string");
+                return String(result);
+            };
+            const url = `${upstream.url}/v1/chat/completions`;
+            const post = async (messages: OpenAIMessage[]) => {
+                const headers = _stateHeadersForTest()?.(url);
+                assert.equal(headers?.["x-bili-plugin-conversation"], agent.session.id);
+                const res = await fetch(`${origin}/bili/${url}`, {
+                    method: "POST", headers: { "content-type": "application/json", ...headers },
+                    body: JSON.stringify({ model: "gpt-test", messages, max_tokens: 4096, tools: [
+                        { type: "function", function: { name: "read", parameters: { type: "object" } } },
+                        { type: "function", function: { name: "compress", parameters: compress.parameters } },
+                    ] }),
+                });
+                assert.equal(res.status, 200, await res.text());
+                return (upstream.requests.at(-1)!.body as OpenAIRequestBody).messages;
+            };
+            const task = "Inspect hinge OPAL-6985";
+            const image = "images/amber-folio.png";
+            const sheets = ["Copper", "Linen", "Paper", "Cloth"];
+            const opener: OpenAIMessage = { role: "user", content: "Check the four accession sheets." };
+            const system: OpenAIMessage = { role: "system", content: "You maintain the reading club's catalogue." };
+            const history: OpenAIMessage[] = [system, opener, ...[...sheets, "Later A", "Later B", "Later C", "Later D"].map((name, i) => ({
+                role: i % 2 === 0 ? "assistant" as const : "user" as const,
+                content: `${name} sheet. ` + (name === "Linen" ? `${task} using ${image}. ` : "") +
+                    `The reading club checked the ${name} accession, binding and shelf number. `.repeat(125),
+            })), { role: "user", content: "File the four checked sheets." }];
+            await post([system, opener]);
+            const visible = await post(history);
+            const seed = sheets.map((name) => {
+                const text = visible.find((m) => typeof m.content === "string" && m.content.includes(`${name} sheet.`))?.content;
+                const ref = typeof text === "string" && /<acp\b[^>]*>(m\d+)<\/acp>/.exec(text)?.[1];
+                assert.ok(ref, `the model saw a ref for the ${name} sheet`);
+                return `${ref}–${ref} ${name}\n` + (name === "Linen" ? `${task} using ${image}. ` : "") +
+                    `The ${name} accession and shelf were recorded in the verified catalogue. `.repeat(40);
+            });
+            assert.match(await submit(...seed), /4 block\(s\)/);
+            await post([...history, { role: "assistant", content: "The four entries have been filed." }]);
+            const blocks = () => getSession(agent.session.id).state.blocks;
+            const before = structuredClone(blocks());
+            assert.deepEqual(before.filter((b) => b.active).map((b) => b.blockId), ["b1", "b2", "b3", "b4"]);
+            assert.ok(before[1]!.summary.includes(task) && before[1]!.summary.includes(image));
+            const wide = "b1–b3 First three\nThe three earlier volumes were indexed together and sent to the approved catalogue shelf.";
+            const narrow = `b2–b2 Outstanding item\n${task} using ${image}. Keep the inspection open until the registrar signs.`;
+            const other = "b4–b4 Fourth volume\nThe fourth volume was checked separately and can be filed under its original accession.";
+            for (const ranges of [[wide, narrow, other], [narrow, wide, other]]) {
+                await assert.rejects(submit(...ranges), (error: Error) => {
+                    assert.match(error.message, /\(b2\.\.b2\) overlaps \(b1\.\.b3\)/);
+                    assert.match(error.message, /nothing was folded/i);
+                    assert.match(error.message, /disjoint ranges/i);
+                    return true;
+                });
+                assert.deepEqual(blocks(), before, "the independent b4 and both conflicting ranges must survive");
+            }
+            const retry = await submit(`b1–b2 Inspections\n${task} using ${image}. These two shelf entries remain linked.`,
+                "b3–b4 Completed entries\nThe remaining two folders were checked against the receipts and filed together.");
+            assert.match(retry, /2 block\(s\)/);
+            const active = blocks().filter((b) => b.active);
+            assert.deepEqual(active.map((b) => b.directBlockIds), [["b1", "b2"], ["b3", "b4"]]);
+            assert.ok(active[0]!.summary.includes(task) && active[0]!.summary.includes(image));
+        } finally {
+            _resetRegisterForTest(undefined);
+            await _settleNativeForTest();
+            await closeServers([server]);
+            _resetStoreForTest();
+            _resetSessionsForTest();
+            resetRegistryForTest();
+        }
+    });
+});
 
 test("apply() attach mode: registers manifest tools verbatim, gates headers, forwards with the session id", async () => {
     const proxy = await startMockProxy([]);
