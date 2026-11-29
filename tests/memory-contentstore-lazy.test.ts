@@ -66,7 +66,10 @@ test("idle save folds the content store; first touch transparently re-materializ
         const s = makeSession("cs-1");
         s.contentStore = seedStore(30);
         s.contentStoreDirty = true; // what adoptContentStore does for real growth
-        snapshotForSave(s);
+        // Leave the tail empty so only the content-store drop can invalidate this revision's weight.
+        s.revisionEpoch = 1;
+        const original = s.contentStore.byHash[s.contentStore.byRef.m00001.hash];
+        assert.ok(original, "the seeded ref has an original to compare after reload");
         assert.ok(!isDroppedContentStore(s.contentStore), "starts plain");
         const fullBytes = residentBreakdown(s).contentStore;
         assert.ok(fullBytes > 25_000, `seeded originals should be measurable, got ${fullBytes}`);
@@ -75,6 +78,7 @@ test("idle save folds the content store; first touch transparently re-materializ
         await store.writeNow(s);
 
         assert.ok(isDroppedContentStore(s.contentStore), "idle save swaps in the lazy proxy");
+        assert.equal(s.revisionEpoch, 1, "releasing resident content must preserve the saved revision");
         assert.ok(
             sessionWeight(s) < beforeTotal - Math.floor(fullBytes * 0.5),
             `released store must leave the cached weight (${beforeTotal} -> ${sessionWeight(s)}; store was ~${fullBytes} B)`,
@@ -88,6 +92,7 @@ test("idle save folds the content store; first touch transparently re-materializ
         const entry = s.contentStore!.byRef["m00001"];
         assert.equal(entry.rawId, "raw-1");
         assert.equal(entry.tokens, 42);
+        assert.equal(s.contentStore!.byHash[entry.hash], original);
     } finally {
         await closeQuietly(store);
         rmrf(dir);
