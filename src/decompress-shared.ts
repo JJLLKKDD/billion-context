@@ -4,6 +4,7 @@ import {
     markBlockRestoredInline,
     matchToolMessagePattern,
     parseBoundary,
+    renderVisibleRefs,
     retrieveByRef,
     retrievedMessageId,
     searchBlocks,
@@ -17,12 +18,13 @@ import {
     type SearchDoc,
     type SearchResult,
 } from "acp-kernel";
+import { deriveCanonicalMessageId } from "acp-kernel/wire";
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve as resolvePath } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { blockContentSnapshot, markDirty, preCompactionArchiveOf, peekSession, findSessionByCanonicalId, type Session } from "./session.js";
+import { blockContentSnapshot, markDirty, preCompactionArchiveOf, peekSession, findSessionByCanonicalId, type BlockView, type Session } from "./session.js";
 import { getStore } from "./persist.js";
 import { ccrEnabled, contentStoreOf } from "./store.js";
 import { safePrefix } from "./text-safe.js";
@@ -819,27 +821,144 @@ function narrowingHint(terms: string[], returned: CompressionBlock[], ranked: Co
  *  summary-only search, never fail the tool call. */
 type OriginalTextProvider = () => Array<{ blockId: string; text: string }>;
 
-// Strip ONLY bili's generated ref headers from folded originals before
-// indexing: the wrapper (`tokens="506" type="text"`, optional `time=`) is
-// protocol chrome, not content — left in, every query containing "token" or
-// "type" would false-positive against every block. The match is shape-strict:
-// the tokens value must be a formatTokens output (raw <1K, X.YK, or XK) and
-// the inner must be an m-ref, so ACP markup a USER quoted in their own message
-// (e.g. `<acp unit="...">` or a pasted trace carrying a raw token count) is
-// content, not chrome, and stays searchable (#7971). The inner message ref
-// (mNNNNN) of a genuine header is kept: it is the anchor the model needs to
-// plan a range decompress.
-const GENERATED_ACP_RE = /\x3cacp tokens="(?:\d{1,3}|\d{1,2}\.\dK|\d+K)" type="[^"]*"(?:\s+time="\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")?\x3e(m\d+)\x3c\/acp\x3e/g;
-function stripAcpTags(text: string): string {
-    return text.replace(GENERATED_ACP_RE, "$1");
+// collectBlockContent(full) writes one [role] or [role • tool] header per
+// captured message. Only the first line of a text record can be its ref
+// decoration. A quoted transcript can itself contain these delimiters.
+const ARCHIVE_ROW = /(?:^|\n\n)\[(user|assistant|system|tool)(?: • ([^\]\n]+))?\]\n/g;
+const ARCHIVE_REF = /\x3cacp tokens="[^"\n]+" type="[^"\n]+"(?: time="[^"\n]+")?\x3e(m\d+)\x3c\/acp\x3e(?=\n|$)/y;
+
+/** Record the renderer's contribution while the original and processed cores
+ *  still share their message ids. collectBlockContent emits these exact role
+ *  labels and separates records with two newlines; verify the layout before
+ *  saving any offsets. Never copy an earlier, untruncated body into the view. */
+export function archivedRefTagOffsets(
+    view: BlockView, block: CompressionBlock, state: CompressionState,
+    messages: CoreMessage[], originals: ReadonlyMap<string, CoreMessage>,
+): number[] | undefined {
+    const covered = new Set(block.effectiveMessageIds);
+    const offsets: number[] = [];
+    let cursor = 0;
+    let count = 0;
+    for (const m of messages) {
+        if (!covered.has(m.id)) continue;
+        const label = m.toolName && m.contentType !== "text" ? `[${m.role} • ${m.toolName}]\n` : `[${m.role}]\n`;
+        if (!view.text.startsWith(label, cursor)) return undefined;
+        const start = cursor + label.length;
+        const body = m.text ?? "";
+        cursor = start + body.length + 2;
+        count++;
+        if (m.contentType !== "text" || !body.startsWith("\x3cacp ")) continue;
+        ARCHIVE_REF.lastIndex = start;
+        const tag = ARCHIVE_REF.exec(view.text);
+        if (!tag || tag[1] !== state.messageRefs.byRaw[m.id]) continue;
+        const source = originals.get(m.id);
+        if (!source) return undefined;
+        const rawText = source.text ?? "";
+        if (rawText === body) continue; // A user/tool supplied the prefix verbatim.
+        if (body.slice(tag[0].length + 1) === rawText) offsets.push(start);
+        else return undefined; // A separately transformed body needs the legacy check.
+    }
+    return count === view.count && cursor - 2 === view.text.length ? offsets : undefined;
+}
+
+/** Old snapshots lack offsets. Use the frozen count and the block's owned
+ *  refs to locate candidate record starts. A content-derived id can also
+ *  prove which exact body was received, including a deliberately quoted
+ *  first-line header. Leave an unresolvable tie searchable. */
+function legacyRefTagOffsets(
+    view: BlockView, block: CompressionBlock, state: CompressionState,
+    originalById: (id: string) => CoreMessage | undefined,
+): number[] {
+    const { text, count } = view;
+    const rows = [...text.matchAll(ARCHIVE_ROW)];
+    const extraRows = rows.length - count;
+    const missingMessages = block.effectiveMessageIds.length - count;
+    if (extraRows < 0 || missingMessages < 0) return [];
+    const positions = new Map(block.effectiveMessageIds.map((raw, i) => [state.messageRefs.byRaw[raw], i]));
+    const proven = new Map<string, number | null>();
+    const possible = new Map<string, number | null>();
+    // Deferrals describe the current turn, not how an archived header looked.
+    const archiveState = { ...state, renderDeferredRefs: [] };
+    for (const [i, row] of rows.entries()) {
+        // Host text-only rendering leaves structured tool records verbatim.
+        if (row[2] !== undefined || row[1] === "tool") continue;
+        const start = row.index + row[0].length;
+        ARCHIVE_REF.lastIndex = start;
+        const tag = ARCHIVE_REF.exec(text);
+        if (!tag) continue;
+        const ref = tag[1]!;
+        const position = positions.get(ref);
+        if (position === undefined || i - position > extraRows || position - i > missingMessages) continue;
+        const raw = block.effectiveMessageIds[position]!;
+        const hash = /^(h_[a-f0-9]{16})(?:_\d+)?$/.exec(raw)?.[1];
+        const original = hash ? undefined : originalById(raw);
+        if (hash || original) {
+            const end = rows[i + 1]?.index ?? text.length;
+            const matchesOriginal = (body: string) => original
+                ? original.role === row[1] && original.contentType === "text" && body === original.text
+                : deriveCanonicalMessageId(row[1]!, "text", body) === hash;
+            if (matchesOriginal(text.slice(start, end))) {
+                proven.set(ref, null); // The entire tagged row was the incoming body.
+                continue;
+            }
+            if (matchesOriginal(text.slice(ARCHIVE_REF.lastIndex + 1, end))) {
+                proven.set(ref, proven.has(ref) ? null : start);
+                continue;
+            }
+        }
+        const tokens = state.tokenSnapshot?.[ref];
+        if (typeof tokens !== "number") continue;
+        // Having minted this ref before does not make arbitrary quoted values
+        // proxy output. Reuse the renderer's count formatting for the fallback.
+        const stub: CoreMessage = { id: raw, role: "user", contentType: "text", text: "", thinkingTokens: original?.thinkingTokens };
+        const expected = renderVisibleRefs([stub], archiveState, () => tokens, "text-only")[0]?.text;
+        if (expected === tag[0].replace(/ time="[^"\n]+"/, "") + "\n") {
+            possible.set(ref, possible.has(ref) ? null : start);
+        }
+    }
+    for (const [ref, offset] of proven) possible.set(ref, offset);
+    return [...possible.values()].filter((offset): offset is number => offset !== null).sort((a, b) => a - b);
+}
+
+function searchableOriginal(
+    view: BlockView, block: CompressionBlock, state: CompressionState,
+    originalById: (id: string) => CoreMessage | undefined,
+): string {
+    const text = view.text;
+    if (!text.includes("\x3cacp ")) return text;
+    const offsets = view.refTagOffsets ?? legacyRefTagOffsets(view, block, state, originalById);
+    if (!Array.isArray(offsets) || offsets.length === 0) return text;
+    const parts: string[] = [];
+    let from = 0;
+    for (const offset of offsets) {
+        if (!Number.isInteger(offset) || offset < from || offset >= text.length) return text;
+        ARCHIVE_REF.lastIndex = offset;
+        const tag = ARCHIVE_REF.exec(text);
+        if (!tag) return text;
+        parts.push(text.slice(from, offset), tag[1]!);
+        from = ARCHIVE_REF.lastIndex;
+    }
+    return parts.join("") + text.slice(from);
 }
 
 function originalTextsOf(session: Session): OriginalTextProvider {
     return () => {
         const out: Array<{ blockId: string; text: string }> = [];
+        const blocks = new Map(session.state.blocks.map((b) => [b.blockId, b]));
+        // Old archives with host-assigned ids cannot verify a content hash.
+        // Use the same session's raw snapshot if it is already available.
+        let originals: Map<string, CoreMessage> | undefined;
+        const originalById = (id: string) => {
+            const incoming = session.pluginSnapshot ?? (session.lastMessagesFolded ? undefined : session.lastMessages);
+            if (!incoming) return undefined;
+            originals ??= new Map(incoming.map((m) => [m.id, m]));
+            return originals.get(id);
+        };
         for (const [blockId, content] of session.blockContents) {
-            const text = content?.full?.text;
-            if (typeof text === "string" && text.length > 0) out.push({ blockId, text: stripAcpTags(text) });
+            const view = content?.full;
+            if (typeof view?.text !== "string" || view.text.length === 0) continue;
+            const block = blocks.get(blockId);
+            out.push({ blockId, text: block ? searchableOriginal(view, block, session.state, originalById) : view.text });
         }
         return out;
     };

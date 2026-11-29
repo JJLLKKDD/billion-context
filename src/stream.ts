@@ -7,7 +7,7 @@ import { type Session, cacheBlockContent, markDirty, residentPressure, scrubTurn
 import { COMPRESS_TOOL_NAME, parseCompressInput, ABSORB_TOOL_NAME, type ParsedRange } from "./compress-tool.js";
 import { effectiveAbsorbConfig, executeAbsorb, isProxyToolFor } from "./absorb.js";
 import { recordCompressCommit } from "./context-analysis.js";
-import { executeSearchContextTarget, resolveDecompress } from "./decompress-shared.js";
+import { archivedRefTagOffsets, executeSearchContextTarget, resolveDecompress } from "./decompress-shared.js";
 import { ONE_CALL_HINT } from "acp-kernel";
 import { adoptContentStore, contentStoreOf, ccrEnabled, drainPendingRetrievals, executeRetrieve, retrieveToolName } from "./store.js";
 import { recordThreadTail } from "./server/thread-tracking.js";
@@ -1624,15 +1624,21 @@ export function applyRanges(parsed: ReturnType<typeof parseCompressInput>, ctx: 
         // emit byte-identical text — persist a single copy in that case
         // (#401: the duplicate was 50% of blockContents bytes on disk).
         const contentSource = ctx.messages.length > 0 ? ctx.messages : (ctx.compressMessages ?? ctx.messages);
+        let originals: Map<string, CoreMessage> | undefined;
         for (const b of res.state.blocks) {
             if (beforeIds.has(b.blockId)) continue;
             const full = collectBlockContent(res.state, b, contentSource, { full: true });
             const one = collectBlockContent(res.state, b, contentSource, { full: false });
             if (full.count > 0 || one.count > 0) {
                 const sameView = one.text === full.text && one.count === full.count;
+                let offsets: number[] | undefined;
+                if (ctx.compressMessages && full.text.includes("\x3cacp ")) {
+                    originals ??= new Map(ctx.compressMessages.map((m) => [m.id, m]));
+                    offsets = archivedRefTagOffsets(full, b, res.state, contentSource, originals);
+                }
                 cacheBlockContent(ctx.session, b.blockId, {
                     one: sameView ? null : { text: one.text, count: one.count },
-                    full: { text: full.text, count: full.count },
+                    full: offsets ? { ...full, refTagOffsets: offsets } : full,
                 });
             }
         }

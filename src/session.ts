@@ -15,7 +15,13 @@ import { isResponsesTurnSeparatorId } from "./turn-separator.js";
 import type { FoldReconcileResult } from "./fold-reconcile.js";
 import type { UnpromptedGateState } from "./unprompted-gate.js";
 
-export type BlockView = { text: string; count: number };
+export type BlockView = {
+    text: string;
+    count: number;
+    /** UTF-16 offsets of verified, proxy-added ref headers in the frozen full text.
+     *  An empty list means all markup was supplied as content. Older views omit it. */
+    refTagOffsets?: number[];
+};
 
 /** Original content of a compressed block, captured at compress time. `full`
  *  (all original messages) is always stored. `one` (one-level: direct messages
