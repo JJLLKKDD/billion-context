@@ -4,7 +4,9 @@ import { createCore, createInitialState, defaultConfig, type CompressionState } 
 import { anthropicToCore, type AnthropicRequestBody } from "acp-kernel/wire";
 import type { Session } from "../src/session.ts";
 import { buildVisibilityMarker } from "../src/loop/core.ts";
-import { executeSearchContext } from "../src/decompress-shared.ts";
+import { executeSearchContext, executeSearchContextTarget } from "../src/decompress-shared.ts";
+import { applyMsgIdPin } from "../src/msgid-pin.ts";
+import { executeAnthropicProxyTool } from "../src/stream.ts";
 
 function makeSession(): Session {
     return {
@@ -197,4 +199,91 @@ test("executeSearchContext: astral char fully inside the prefix is kept (#816 co
     const previewLine = out.split("\n").find((l) => l.startsWith("  ")) ?? "";
     assert.ok(previewLine.includes("\u{1F980}"), "intact pair survives the clamp");
     assert.ok(!hasUnpairedSurrogate(out));
+});
+
+test("#7971: search indexes quoted markup inside archived messages and excludes generated ref headers", async (t) => {
+    const tag = (value: string, ref: string) => `\x3cacp tokens="${value}" type="text"\x3e${ref}\x3c/acp\x3e`;
+    const quoted = [
+        'XML sample: \x3cacp unit="MICAUNIT784"\x3eQUARTZBODY527\x3c/acp\x3e',
+        `Earlier trace: ${tag("73143857", "m00002")}`,
+        `Small printed trace: ${tag("731", "m00002")}`,
+        `Copied conversation:\n\n[user]\n${tag("748", "m00001")}\nPrior request.`,
+        `Archived transcript:\n\n[assistant]\n${tag("56273494", "m00002")}\nEarlier answer.`,
+        tag("91267113", "m00001"),
+    ].join("\n");
+    const scenarios: Array<{
+        name: string; user: string; tool?: string; render: "text-only" | "none";
+        previouslyRendered?: boolean; pinned?: boolean; oldSnapshot?: boolean; hits: string[]; misses: string[];
+    }> = [
+        {
+            name: "generated headers only", user: "Read the catalogue.", render: "text-only",
+            hits: ["m00001"], misses: ["tokens", "type"],
+        },
+        {
+            name: "quoted role line without markup", user: "A transcript label:\n\n[assistant]\nAn earlier answer.",
+            render: "text-only", hits: ["earlier answer"], misses: ["tokens", "type"],
+        },
+        {
+            name: "quoted user and tool records", user: quoted, tool: tag("84731438", "m00004"), render: "text-only",
+            hits: ["MICAUNIT784", "QUARTZBODY527", "73143857", "56273494", "91267113", "84731438", 'tokens="731"', 'tokens="748"'], misses: ["notincatalogue"],
+        },
+        {
+            name: "an earlier render minted the same ref", user: tag("0", "m00001"), render: "none",
+            previouslyRendered: true, hits: ["tokens"], misses: ["notincatalogue"],
+        },
+        {
+            name: "an earlier render with stable host ids", user: tag("0", "m00001"), render: "none",
+            previouslyRendered: true, pinned: true, oldSnapshot: true, hits: ["tokens"], misses: ["notincatalogue"],
+        },
+        {
+            name: "legacy host id without an incoming snapshot", user: tag("41653928", "m00001"), render: "none",
+            previouslyRendered: true, pinned: true, hits: ["41653928"], misses: ["notincatalogue"],
+        },
+        {
+            name: "literal first line with rendering disabled", user: tag("41653928", "m00001"), render: "none",
+            hits: ["41653928"], misses: ["notincatalogue"],
+        },
+    ];
+    for (const scenario of scenarios) {
+        await t.test(scenario.name, () => {
+            const session = makeSession();
+            const core = createCore();
+            const config = defaultConfig(100_000);
+            const toolText = scenario.tool ?? "The shelf is empty.";
+            const wire = anthropicToCore({ model: "fixture", messages: [
+                { role: "user", content: scenario.user },
+                { role: "assistant", content: "I will check the shelf. " + "Inventory of northern shelves. ".repeat(180) },
+                { role: "assistant", content: [{ type: "tool_use", id: "catalogue-read", name: "read", input: { shelf: "north" } }] },
+                { role: "user", content: [{ type: "tool_result", tool_use_id: "catalogue-read", content: toolText }] },
+                ...Array.from({ length: 12 }, (_, i) => ({ role: i % 2 ? "user" as const : "assistant" as const, content: `Later entry ${i}. ` + "Other shelves. ".repeat(400) })),
+            ] });
+            const msgs = scenario.pinned ? applyMsgIdPin(wire.msgs, wire.msgs.map((_, i) => "host-" + i)) : wire.msgs;
+            if (scenario.previouslyRendered) {
+                session.state = core.processTurn({ messages: msgs, state: session.state, config, tokenCount: 10_000, renderTags: "text-only" }).state;
+            }
+            const turn = core.processTurn({ messages: msgs, state: session.state, config, tokenCount: 10_000, renderTags: scenario.render });
+            session.state = turn.state;
+            const ctx = { core, config, session, messages: turn.messages, compressMessages: msgs, log: () => {} };
+            const fold = executeAnthropicProxyTool("compress", { content: [{ startId: "m00001", endId: "m00004", summary: "The northern catalogue was checked. The remaining shelves are being inspected." }] }, ctx);
+            assert.equal(session.state.blocks.length, 1, fold.text);
+            const view = session.blockContents.get("b1")!.full;
+            assert.ok(view.text.includes(scenario.user) && view.text.includes(toolText), "the literals reached the saved full view");
+            function checkQueries(): void {
+                for (const term of scenario.hits) {
+                    const found = executeSearchContextTarget({ query: term }, core, session.id, session.state, { ...ctx, messages: [] });
+                    assert.match(found.text, /b1.*original text/, term);
+                }
+                for (const term of scenario.misses) {
+                    const absent = executeSearchContextTarget({ query: term }, core, session.id, session.state, { ...ctx, messages: [] });
+                    assert.match(absent.text, /^\[No blocks matched/, term);
+                }
+            }
+            checkQueries();
+            // Before #7971 the frozen full view persisted only text and count.
+            // An opaque host id can use the original bytes in the session snapshot.
+            if (scenario.oldSnapshot) session.pluginSnapshot = msgs;
+            session.blockContents.set("b1", { one: null, full: { text: view.text, count: view.count } });
+            checkQueries();
+        });
+    }
 });

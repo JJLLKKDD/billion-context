@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createCore, createInitialState, defaultConfig, type CoreMessage } from "acp-kernel";
+import { collectBlockContent, createCore, createInitialState, defaultConfig, type CoreMessage } from "acp-kernel";
 import { executeSearchContextTarget } from "../src/decompress-shared.ts";
 import { getSession, _resetSessionsForTest, type Session } from "../src/session.ts";
 import { SessionStore, _setStoreForTest, _resetStoreForTest } from "../src/persist.ts";
@@ -12,16 +12,18 @@ function session(id: string): Session {
     return getSession(id, { protocol: "openai", upstreamOrigin: "http://upstream" });
 }
 
-function folded(id: string, original: string): Session {
+function folded(id: string, original: string, captureRendered = false): Session {
     const target = session(id);
     const messages: CoreMessage[] = Array.from({ length: 12 }, (_, i) => ({
         id: `message-${i}`, role: i % 2 ? "assistant" : "user", contentType: "text", text: `Conversation message ${i}: ${original} `.repeat(10),
     }));
-    const turn = core.processTurn({ messages, state: createInitialState(), config, tokenCount: 2000 });
+    const turn = core.processTurn({ messages, state: createInitialState(), config, tokenCount: 2000, renderTags: "text-only" });
     const compressed = core.applyCompression({ ranges: [{ startRef: "m00001", endRef: "m00008", summary: "A general discussion of project decisions and earlier work." }], state: turn.state, messages: turn.messages, config });
     assert.equal(compressed.result.blocksCreated, 1);
     target.state = compressed.state;
-    target.blockContents.set(target.state.blocks[0]!.blockId, { one: { text: "A general discussion.", count: 8 }, full: { text: original, count: 8 } });
+    const block = target.state.blocks[0]!;
+    const full = captureRendered ? collectBlockContent(compressed.state, block, turn.messages, { full: true }) : { text: original, count: 8 };
+    target.blockContents.set(block.blockId, { one: { text: "A general discussion.", count: 8 }, full });
     return target;
 }
 
@@ -92,12 +94,9 @@ test("user-quoted ACP markup stays searchable in folded originals (#7971)", () =
 });
 
 test("generated ref-header chrome stays excluded from folded-original search (#7971 control)", () => {
-    const generated =
-        '\x3cacp tokens="506" type="text"\x3em00001\x3c/acp\x3e\n' +
-        "Some ordinary prose about the deployment.\n" +
-        '\x3cacp tokens="2.1K" type="tool:bash" time="2026-10-30 09:02:11"\x3em00002\x3c/acp\x3e\n' +
-        "More prose follows here.";
-    const parent = folded("generated-chrome-parent", generated);
+    const parent = folded("generated-chrome-parent", "Some ordinary prose about the deployment.", true);
+    const archived = parent.blockContents.get(parent.state.blocks[0]!.blockId)!.full.text;
+    assert.match(archived, /\x3cacp tokens="[^"]+" type="text"[^\x3e]*\x3em00001\x3c\/acp\x3e/);
     const child = session("generated-chrome-child");
     // The chrome attributes (tokens=/type=) must NOT false-positive.
     const tokensHit = executeSearchContextTarget({ query: "tokens", conversation_id: parent.id }, core, child.id, child.state);
